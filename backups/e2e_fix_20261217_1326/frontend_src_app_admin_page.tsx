@@ -1,0 +1,584 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { DiscoveryRunLog, Opportunity, SourcePortal, DashboardStats } from "@/types/opportunity";
+import { OpportunityModal } from "@/components/OpportunityModal";
+import { useApp } from "@/context/AppContext";
+import { useLivePolling } from "@/hooks/useLivePolling";
+import {
+  CheckCircle2,
+  XCircle,
+  Play,
+  Globe,
+  ShieldAlert,
+  RefreshCw,
+  ExternalLink,
+  PlusCircle,
+  LogOut,
+} from "lucide-react";
+
+export default function AdminDashboardPage() {
+  const router = useRouter();
+  const { user, token, loadingUser, logout } = useApp();
+  const [pending, setPending] = useState<Opportunity[]>([]);
+  const [sources, setSources] = useState<SourcePortal[]>([]);
+  const [logs, setLogs] = useState<DiscoveryRunLog[]>([]);
+  const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [selected, setSelected] = useState<Opportunity | null>(null);
+  const [runningEngine, setRunningEngine] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("student internship course hackathon");
+  const [searchScope, setSearchScope] = useState<"all" | "government" | "company">("all");
+  const [searchStatusMsg, setSearchStatusMsg] = useState<string | null>(null);
+
+  // URL Verifier & Add form
+  const [verifyUrl, setVerifyUrl] = useState("");
+  const [verifyResult, setVerifyResult] = useState<string | null>(null);
+  const [newTitle, setNewTitle] = useState("");
+  const [newOrg, setNewOrg] = useState("");
+  const [newTier, setNewTier] = useState("Tier 1");
+  const [newCategory, setNewCategory] = useState("Internships");
+  const [newUrl, setNewUrl] = useState("");
+  const [submitMsg, setSubmitMsg] = useState<string | null>(null);
+
+  const getAuthHeaders = useCallback(
+    (includeJson = false): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      if (includeJson) headers["Content-Type"] = "application/json";
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      return headers;
+    },
+    [token]
+  );
+
+  const fetchAdminData = useCallback(
+    async (signal: AbortSignal) => {
+      const [pRes, sRes, lRes, stRes] = await Promise.all([
+        fetch("/api/opportunities?approval_status=Pending", { headers: getAuthHeaders(), signal }),
+        fetch("/api/sources", { signal }),
+        fetch("/api/engine/logs", { headers: getAuthHeaders(), signal }),
+        fetch("/api/stats", { signal }),
+      ]);
+      if (lRes.status === 401 || pRes.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      if (!pRes.ok || !sRes.ok || !lRes.ok || !stRes.ok) {
+        throw new Error("Unable to load live admin dashboard data from the backend. Please retry.");
+      }
+      setPending(await pRes.json());
+      setSources(await sRes.json());
+      setLogs(await lRes.json());
+      setStats(await stRes.json());
+    },
+    [getAuthHeaders, router]
+  );
+
+  const adminEnabled = !loadingUser && Boolean(user) && Boolean(token) && user?.role === "admin";
+  const {
+    error: loadError,
+    isStale,
+    lastUpdatedAt,
+    refresh: loadAdminData,
+  } = useLivePolling(fetchAdminData, { intervalMs: 30_000, enabled: adminEnabled });
+
+  useEffect(() => {
+    if (!loadingUser) {
+      if (!user || !token) {
+        router.replace("/login");
+        return;
+      }
+      if (user.role !== "admin") {
+        router.replace("/");
+      }
+    }
+  }, [loadingUser, user, token, router]);
+
+  if (loadingUser || !user || user.role !== "admin") {
+    return <div className="h-64 animate-pulse rounded-2xl bg-[var(--bg-subtle)]" />;
+  }
+
+  const handleDecision = async (id: string, action: "approve" | "reject") => {
+    const res = await fetch(`/api/opportunities/${id}/${action}`, {
+      method: "POST",
+      headers: getAuthHeaders(true),
+      body: JSON.stringify({
+        admin_notes: action === "approve" ? "Verified by Admin" : "Rejected by Admin",
+      }),
+    });
+    if (res.status === 401) {
+      router.replace("/login");
+      return;
+    }
+    loadAdminData();
+  };
+
+  const triggerEngine = async (crawlLive: boolean) => {
+    setRunningEngine(true);
+    try {
+      const res = await fetch(
+        `/api/engine/run?crawl_live=${crawlLive}&max_sources=5&use_search_engine=${crawlLive}`,
+        {
+          method: "POST",
+          headers: getAuthHeaders(),
+        }
+      );
+      if (res.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      await loadAdminData();
+    } finally {
+      setRunningEngine(false);
+    }
+  };
+
+  const handleSearchDiscover = async () => {
+    if (!searchQuery.trim()) return;
+    setRunningEngine(true);
+    setSearchStatusMsg(null);
+    try {
+      const params = new URLSearchParams({
+        query: searchQuery.trim(),
+        scope: searchScope,
+        max_results: "10",
+      });
+      const res = await fetch(`/api/engine/search-discover?${params.toString()}`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+      });
+      if (res.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        setSearchStatusMsg(
+          `Verified ${data.total_verified} official results • ${data.newly_queued} new queued for review • ${data.duplicates_skipped} duplicates skipped.`
+        );
+        await loadAdminData();
+      } else {
+        setSearchStatusMsg("Search discovery failed. Please try again.");
+      }
+    } finally {
+      setRunningEngine(false);
+    }
+  };
+
+  const handleVerifyUrl = async () => {
+    if (!verifyUrl) return;
+    setVerifyResult("Checking official domain & live reachability...");
+    const res = await fetch("/api/opportunities/verify-url", {
+      method: "POST",
+      headers: getAuthHeaders(true),
+      body: JSON.stringify({ url: verifyUrl }),
+    });
+    if (res.status === 401) {
+      router.replace("/login");
+      return;
+    }
+    const data = await res.json();
+    setVerifyResult(
+      `${data.is_official ? "✅ OFFICIAL" : "⚠️ FLAGGED"} — ${data.reason} (HTTP ${
+        data.http_status ?? "N/A"
+      })`
+    );
+  };
+
+  const handleCreateOpportunity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitMsg(null);
+    const res = await fetch("/api/opportunities", {
+      method: "POST",
+      headers: getAuthHeaders(true),
+      body: JSON.stringify({
+        title: newTitle,
+        organization: newOrg,
+        company_tier: newTier,
+        category: newCategory,
+        official_registration_url: newUrl,
+        source_url: newUrl,
+        approval_status: "Pending",
+      }),
+    });
+    if (res.status === 401) {
+      router.replace("/login");
+      return;
+    }
+    if (res.ok) {
+      setSubmitMsg("Added to Pending Admin Verification Queue.");
+      setNewTitle("");
+      setNewOrg("");
+      setNewUrl("");
+      loadAdminData();
+    } else {
+      const err = await res.json();
+      setSubmitMsg(`Blocked: ${err.detail}`);
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      {/* Header & Daily Engine Controls */}
+      <section className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-800 bg-[#0d1320] p-6 sm:flex-row sm:items-center">
+        <div>
+          <h1 className="text-2xl font-bold text-white">Admin Verification & Discovery Engine</h1>
+          <p className="mt-1 text-sm text-slate-400">
+            Human-in-the-loop verification stage: review newly discovered opportunities before
+            publishing to the Student Dashboard.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            disabled={runningEngine}
+            onClick={() => triggerEngine(false)}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-200 hover:border-indigo-500 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-4 w-4 ${runningEngine ? "animate-spin" : ""}`} />
+            Run Expiry & 7-Day Check
+          </button>
+          <button
+            disabled={runningEngine}
+            onClick={() => triggerEngine(true)}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+          >
+            <Play className="h-4 w-4" />
+            Run Live Official Crawl
+          </button>
+          <button
+            onClick={async () => {
+              await logout();
+              router.push("/login");
+            }}
+            className="inline-flex items-center gap-2 rounded-lg border border-rose-700 px-4 py-2 text-xs font-semibold text-rose-400 hover:bg-rose-950/40"
+          >
+            <LogOut className="h-4 w-4" />
+            Logout
+          </button>
+        </div>
+      </section>
+
+      {loadError && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-700 bg-rose-950/50 px-5 py-4 text-sm text-rose-200">
+          <span>
+            {loadError}
+            {isStale && lastUpdatedAt ? ` (Last synced ${lastUpdatedAt.toLocaleTimeString()})` : ""}
+          </span>
+          <button
+            onClick={loadAdminData}
+            className="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {stats && (
+        <section className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+          <div className="rounded-xl border border-slate-800 bg-[#0d1320] p-4">
+            <div className="text-[11px] uppercase tracking-wider text-slate-400">Total</div>
+            <div className="mt-1 text-2xl font-bold text-white">{stats.total_opportunities}</div>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-[#0d1320] p-4">
+            <div className="text-[11px] uppercase tracking-wider text-slate-400">Approved</div>
+            <div className="mt-1 text-2xl font-bold text-emerald-400">{stats.approved_open}</div>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-[#0d1320] p-4">
+            <div className="text-[11px] uppercase tracking-wider text-slate-400">Pending</div>
+            <div className="mt-1 text-2xl font-bold text-amber-400">{stats.pending_approval}</div>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-[#0d1320] p-4">
+            <div className="text-[11px] uppercase tracking-wider text-slate-400">Closing ≤7d</div>
+            <div className="mt-1 text-2xl font-bold text-rose-400">{stats.closing_soon}</div>
+          </div>
+          <div className="rounded-xl border border-slate-800 bg-[#0d1320] p-4">
+            <div className="text-[11px] uppercase tracking-wider text-slate-400">Sources</div>
+            <div className="mt-1 text-2xl font-bold text-indigo-400">{stats.total_sources}</div>
+          </div>
+        </section>
+      )}
+
+      {/* Official Search Engine Discovery */}
+      <section className="rounded-2xl border border-slate-800 bg-[#0d1320] p-6">
+        <h2 className="text-base font-semibold text-white">
+          Official Search Engine Discovery (Large Organizations &amp; Government Portals)
+        </h2>
+        <p className="mt-1 text-xs text-slate-400">
+          Searches verified company career portals and .gov.in websites, filters out third-party blogs,
+          and queues new courses, internships, events, and hackathons for approval.
+        </p>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="e.g. AI internship, Smart India Hackathon, free cloud course..."
+            className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+          />
+          <select
+            value={searchScope}
+            onChange={(e) => setSearchScope(e.target.value as "all" | "government" | "company")}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="all">All Official Sources</option>
+            <option value="government">Government Portals (.gov.in)</option>
+            <option value="company">Large Organizations (Tier 1 &amp; 2)</option>
+          </select>
+          <button
+            disabled={runningEngine}
+            onClick={handleSearchDiscover}
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5" />
+            Search &amp; Queue
+          </button>
+        </div>
+        {searchStatusMsg && (
+          <p className="mt-3 text-xs font-medium text-emerald-400">{searchStatusMsg}</p>
+        )}
+      </section>
+
+      {/* Pending Admin Approval Queue */}
+      <section className="rounded-2xl border border-slate-800 bg-[#0d1320] p-6">
+        <div className="flex items-center justify-between">
+          <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
+            <ShieldAlert className="h-5 w-5 text-amber-400" />
+            Pending Verification Queue ({pending.length})
+          </h2>
+        </div>
+
+        {pending.length === 0 ? (
+          <p className="mt-4 text-sm text-slate-400">
+            All discovered opportunities have been reviewed.
+          </p>
+        ) : (
+          <div className="mt-4 space-y-3">
+            {pending.map((opp) => (
+              <div
+                key={opp.opportunity_id}
+                className="flex flex-col justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4 md:flex-row md:items-center"
+              >
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="rounded bg-indigo-500/20 px-2 py-0.5 text-xs font-semibold text-indigo-300">
+                      {opp.opportunity_id}
+                    </span>
+                    <span className="text-xs font-medium text-slate-400">
+                      {opp.organization} ({opp.company_tier}) • {opp.category}
+                    </span>
+                  </div>
+                  <h3 className="mt-1 font-semibold text-white">{opp.title}</h3>
+                  <p className="mt-1 text-xs text-slate-400">{opp.short_description}</p>
+                  <a
+                    href={opp.source_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-1.5 inline-flex items-center gap-1 text-xs text-emerald-400 hover:underline"
+                  >
+                    {opp.source_url} <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+                <div className="flex shrink-0 flex-wrap gap-2">
+                  <button
+                    onClick={() => setSelected(opp)}
+                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:text-white"
+                  >
+                    Inspect
+                  </button>
+                  <button
+                    onClick={() => handleDecision(opp.opportunity_id, "approve")}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+                  </button>
+                  <button
+                    onClick={() => handleDecision(opp.opportunity_id, "reject")}
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600/80 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-600"
+                  >
+                    <XCircle className="h-3.5 w-3.5" /> Reject
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Live URL Verifier & Add Opportunity */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <section className="rounded-2xl border border-slate-800 bg-[#0d1320] p-6">
+          <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+            <Globe className="h-4 w-4 text-indigo-400" /> Official Source URL Verifier
+          </h2>
+          <p className="mt-1 text-xs text-slate-400">
+            Blocks Telegram, blogs, and third-party job boards. Verifies official company/gov domains.
+          </p>
+          <div className="mt-4 flex gap-2">
+            <input
+              type="url"
+              value={verifyUrl}
+              onChange={(e) => setVerifyUrl(e.target.value)}
+              placeholder="https://careers.google.com/students/"
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+            />
+            <button
+              onClick={handleVerifyUrl}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+            >
+              Verify
+            </button>
+          </div>
+          {verifyResult && (
+            <div className="mt-3 rounded-lg border border-slate-700 bg-slate-900 p-3 text-xs text-slate-200">
+              {verifyResult}
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-2xl border border-slate-800 bg-[#0d1320] p-6">
+          <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+            <PlusCircle className="h-4 w-4 text-emerald-400" /> Submit Opportunity to Queue
+          </h2>
+          <form onSubmit={handleCreateOpportunity} className="mt-3 space-y-2.5">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                required
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="Opportunity Title"
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+              />
+              <input
+                required
+                value={newOrg}
+                onChange={(e) => setNewOrg(e.target.value)}
+                placeholder="Organization (e.g., NVIDIA)"
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={newTier}
+                onChange={(e) => setNewTier(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+              >
+                <option value="Tier 1">Tier 1</option>
+                <option value="Tier 2">Tier 2</option>
+                <option value="Government">Government</option>
+                <option value="Startup">Startup</option>
+              </select>
+              <select
+                value={newCategory}
+                onChange={(e) => setNewCategory(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+              >
+                <option value="Company Courses">Company Courses</option>
+                <option value="Internships">Internships</option>
+                <option value="Events">Events</option>
+                <option value="Hackathons">Hackathons</option>
+              </select>
+            </div>
+            <div className="flex gap-2">
+              <input
+                required
+                type="url"
+                value={newUrl}
+                onChange={(e) => setNewUrl(e.target.value)}
+                placeholder="Official Registration & Source URL"
+                className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                Queue
+              </button>
+            </div>
+            {submitMsg && <p className="text-xs text-amber-300">{submitMsg}</p>}
+          </form>
+        </section>
+      </div>
+
+      {/* Discovery Engine Run Logs */}
+      <section className="rounded-2xl border border-slate-800 bg-[#0d1320] p-6">
+        <h2 className="text-base font-semibold text-white">Daily Discovery Engine Logs</h2>
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full text-left text-xs text-slate-300">
+            <thead className="border-b border-slate-800 text-slate-400">
+              <tr>
+                <th className="py-2 pr-4">Run #</th>
+                <th className="py-2 pr-4">Started</th>
+                <th className="py-2 pr-4">Portals</th>
+                <th className="py-2 pr-4">New</th>
+                <th className="py-2 pr-4">Closing ≤7d</th>
+                <th className="py-2 pr-4">Summary</th>
+              </tr>
+            </thead>
+            <tbody>
+              {logs.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-4 text-slate-500">
+                    No engine runs yet. Click &quot;Run Expiry &amp; 7-Day Check&quot; above.
+                  </td>
+                </tr>
+              ) : (
+                logs.map((log) => (
+                  <tr key={log.id} className="border-b border-slate-800/50">
+                    <td className="py-2 pr-4 font-mono">#{log.id}</td>
+                    <td className="py-2 pr-4">{new Date(log.started_at).toLocaleString()}</td>
+                    <td className="py-2 pr-4">{log.sources_checked}</td>
+                    <td className="py-2 pr-4">{log.new_discovered}</td>
+                    <td className="py-2 pr-4">{log.closing_soon_count}</td>
+                    <td className="py-2 pr-4">{log.summary}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Official Source Registry */}
+      <section className="rounded-2xl border border-slate-800 bg-[#0d1320] p-6">
+        <h2 className="text-base font-semibold text-white">
+          Monitored Official Source Registry ({sources.length} Portals)
+        </h2>
+        <div className="mt-3 max-h-80 overflow-y-auto">
+          <table className="w-full text-left text-xs text-slate-300">
+            <thead className="sticky top-0 border-b border-slate-800 bg-[#0d1320] text-slate-400">
+              <tr>
+                <th className="py-2 pr-4">Portal</th>
+                <th className="py-2 pr-4">Organization</th>
+                <th className="py-2 pr-4">Tier</th>
+                <th className="py-2 pr-4">Frequency</th>
+                <th className="py-2 pr-4">Last Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sources.map((src) => (
+                <tr key={src.id} className="border-b border-slate-800/50">
+                  <td className="py-2 pr-4">
+                    <a
+                      href={src.portal_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-indigo-300 hover:underline"
+                    >
+                      {src.name}
+                    </a>
+                  </td>
+                  <td className="py-2 pr-4">{src.organization}</td>
+                  <td className="py-2 pr-4">{src.tier}</td>
+                  <td className="py-2 pr-4">{src.monitoring_frequency}</td>
+                  <td className="py-2 pr-4">{src.last_status}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <OpportunityModal opportunity={selected} onClose={() => setSelected(null)} />
+    </div>
+  );
+}
